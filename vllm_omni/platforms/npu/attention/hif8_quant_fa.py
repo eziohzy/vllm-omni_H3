@@ -21,11 +21,23 @@ The first call in a process resolves the aclnn operator with a clean
 ``ASCEND_CUSTOM_OPP_PATH``: vllm-omni and MindIE-SD prepend their vendor OPP
 directories to that variable before spawning workers, and the operator lookup
 segfaults while scanning them.
+
+That call also has to happen before MindIE-SD's vendor op library is loaded.
+``aclnnQuantFlashAttnMetadataGetWorkspaceSize`` exists both in CANN and in
+MindIE-SD's vendor library (``mindiesd/ops/vendors/aie_ascendc``), with
+different ABIs, and the extension binds to whichever library is loaded first.
+In a serve worker MindIE-SD is imported while the model is loaded, before any
+attention backend code runs, so the first call has to come from process start:
+deployments call :func:`warm_up` from a ``sitecustomize`` that runs in spawned
+workers. The backend constructor calls it as well, which covers processes that
+have not imported MindIE-SD, and both places raise a clear error instead of
+segfaulting once MindIE-SD is in the process.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import threading
 
 import torch
@@ -58,6 +70,31 @@ def is_available() -> bool:
         logger.warning("HiFloat8 attention is unavailable: %r", exc)
         return False
     return True
+
+
+def mindiesd_vendor_lib_loaded(maps_path: str = "/proc/self/maps") -> bool:
+    """Whether MindIE-SD's vendor op library is mapped into this process.
+
+    MindIE-SD ships its own ``libcust_opapi.so`` under ``ops/vendors/aie_ascendc``
+    that exports the quant_flash_attn aclnn entry points with a different ABI.
+    """
+    try:
+        with open(maps_path, encoding="utf-8", errors="ignore") as maps:
+            return any("libcust_opapi.so" in line and ("mindiesd" in line or "aie_ascendc" in line) for line in maps)
+    except OSError:
+        return False
+
+
+def check_can_warm() -> None:
+    """Raise if warming the operator now would bind to MindIE-SD's implementation."""
+    if not _warmed and ("mindiesd" in sys.modules or mindiesd_vendor_lib_loaded()):
+        raise RuntimeError(
+            "HIF8_ATTN: MindIE-SD is already loaded in this process, and its vendor op library exports "
+            "aclnnQuantFlashAttnMetadataGetWorkspaceSize with an incompatible ABI. quant_flash_attn must be "
+            "warmed once per worker process before MindIE-SD loads, otherwise the first attention call "
+            "segfaults. Deployments do this from a sitecustomize that calls "
+            "vllm_omni.platforms.npu.attention.hif8_quant_fa.warm_up() in spawned workers."
+        )
 
 
 def _load_operator():
@@ -154,6 +191,25 @@ def _forward(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softma
         layout_out="BSND",
     )
     return out.to(torch.bfloat16).contiguous()
+
+
+def warm_up() -> None:
+    """Bind the operator with one tiny attention call on the current device.
+
+    Call this once per process, before MindIE-SD loads. Once the extension has
+    bound the aclnn symbols against the default CANN libraries, loading
+    MindIE-SD's vendor library later no longer matters. A second call is a
+    no-op. The device is left initialized.
+    """
+    if _warmed:
+        return
+    check_can_warm()
+
+    import torch_npu
+
+    q = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16, device="npu")
+    quant_fa_forward(q, q, q, softmax_scale=128**-0.5)
+    torch.npu.synchronize()
 
 
 def quant_fa_forward(

@@ -13,6 +13,12 @@ document, which is what MiniMax-H3 produces outside ring sequence parallelism:
 packing. Anything else falls back to the parent bf16 path with a warning, so
 a caller never silently gets a different attention than it asked for. Set
 ``HIF8_ATTN_STRICT=1`` to turn every fallback into an error while validating.
+
+The operator must be warmed once per process before MindIE-SD loads, because
+MindIE-SD's vendor library exports the same aclnn entry points with a different
+ABI (see ``hif8_quant_fa``). Deployments call ``hif8_quant_fa.warm_up()`` from
+a ``sitecustomize`` that runs in spawned workers; without it the backend raises
+instead of segfaulting on the first attention call.
 """
 
 from __future__ import annotations
@@ -64,13 +70,15 @@ class Hif8AttnBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
-        """Fail before model construction when the operator package is missing."""
+        """Fail before model construction when the operator cannot be used."""
         from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
         if not hif8_quant_fa.is_available():
             raise ImportError(
                 "HIF8_ATTN needs torch_npu and cann_ops_transformer (CANN 9.2 or newer) on an Ascend NPU host"
             )
+        # A clear error here beats a segfault on the first attention call.
+        hif8_quant_fa.check_can_warm()
 
 
 class Hif8AttnImpl(FlashAttentionImpl):
@@ -97,6 +105,14 @@ class Hif8AttnImpl(FlashAttentionImpl):
         # num_heads / causal / softmax_scale / qkv_layout).
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
+
+        # Bind the operator while the process still has only the default CANN
+        # libraries loaded. In a serve worker MindIE-SD is already loaded by the
+        # time the model is built, so this only succeeds when a sitecustomize
+        # warmed the operator at process start; otherwise it raises.
+        from vllm_omni.platforms.npu.attention import hif8_quant_fa
+
+        hif8_quant_fa.warm_up()
 
     def _unsupported_reason(self, query: torch.Tensor, attn_metadata: "AttentionMetadata | None") -> str | None:
         """Why this call cannot use the HiFloat8 path, or ``None`` if it can.

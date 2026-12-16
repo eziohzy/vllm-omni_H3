@@ -25,10 +25,16 @@ _HEAD_DIM = 128
 _SCALE = _HEAD_DIM**-0.5
 _PARENT_RESULT = "parent-bf16-output"
 
+# The fixture below replaces warm_up so that construction never touches a device;
+# tests that exercise warm_up itself call the original.
+_REAL_WARM_UP = hif8_quant_fa.warm_up
+
 
 @pytest.fixture(autouse=True)
 def _isolated_fallback_state(monkeypatch):
     monkeypatch.delenv("HIF8_ATTN_STRICT", raising=False)
+    # Construction warms the operator up on the NPU; a unit test must not touch a device.
+    monkeypatch.setattr(hif8_quant_fa, "warm_up", lambda: None)
     hif8_attn._FALLBACK_LOGGED.clear()
     yield
     hif8_attn._FALLBACK_LOGGED.clear()
@@ -160,6 +166,78 @@ def test_impl_accepts_the_kwargs_attention_layer_passes():
     assert (impl.num_heads, impl.head_size, impl.num_kv_heads) == (_HEADS, _HEAD_DIM, _HEADS)
     assert impl.softmax_scale == _SCALE
     assert impl.causal is False
+
+
+def test_impl_warms_up_the_operator_when_it_is_constructed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(hif8_quant_fa, "warm_up", lambda: calls.append(1))
+
+    _make_impl()
+
+    assert len(calls) == 1
+
+
+def test_impl_construction_propagates_a_warm_up_failure(monkeypatch):
+    def failing_warm_up():
+        raise RuntimeError("MindIE-SD is already loaded in this process")
+
+    monkeypatch.setattr(hif8_quant_fa, "warm_up", failing_warm_up)
+
+    with pytest.raises(RuntimeError, match="MindIE-SD"):
+        _make_impl()
+
+
+def test_warm_up_fails_fast_when_mindiesd_is_imported(monkeypatch):
+    monkeypatch.setattr(hif8_quant_fa, "_warmed", False)
+    monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
+
+    with pytest.raises(RuntimeError, match="MindIE-SD is already loaded in this process"):
+        _REAL_WARM_UP()
+    with pytest.raises(RuntimeError, match="MindIE-SD is already loaded in this process"):
+        hif8_quant_fa.check_can_warm()
+
+
+def test_warm_up_fails_fast_when_mindiesd_library_is_mapped(monkeypatch):
+    monkeypatch.setattr(hif8_quant_fa, "_warmed", False)
+    monkeypatch.setattr(hif8_quant_fa, "mindiesd_vendor_lib_loaded", lambda *args, **kwargs: True)
+
+    with pytest.raises(RuntimeError, match="MindIE-SD is already loaded in this process"):
+        _REAL_WARM_UP()
+    with pytest.raises(RuntimeError, match="MindIE-SD is already loaded in this process"):
+        hif8_quant_fa.check_can_warm()
+
+
+def test_warm_up_is_a_noop_once_the_operator_is_bound(monkeypatch):
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("the process map must not be read after a warm-up")
+
+    monkeypatch.setattr(hif8_quant_fa, "_warmed", True)
+    monkeypatch.setattr(hif8_quant_fa, "mindiesd_vendor_lib_loaded", must_not_run)
+
+    _REAL_WARM_UP()
+    hif8_quant_fa.check_can_warm()
+
+
+def test_validate_available_fails_fast_when_mindiesd_is_already_loaded(monkeypatch):
+    monkeypatch.setattr(hif8_quant_fa, "is_available", lambda: True)
+    monkeypatch.setattr(hif8_quant_fa, "_warmed", False)
+    monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
+
+    with pytest.raises(RuntimeError, match="MindIE-SD"):
+        Hif8AttnBackend.validate_available()
+
+
+def test_mindiesd_vendor_lib_loaded_matches_only_mindiesd_paths(tmp_path):
+    maps = tmp_path / "maps"
+    cann_line = "7f00-7f01 r-xp 0 00:00 0 /cann/opp/vendors/batch_invariant/op_api/lib/libcust_opapi.so\n"
+    mindiesd_line = "7f02-7f03 r-xp 0 00:00 0 /site-packages/mindiesd/ops/vendors/aie_ascendc/op_api/lib/libcust_opapi.so\n"
+
+    maps.write_text(cann_line + mindiesd_line)
+    assert hif8_quant_fa.mindiesd_vendor_lib_loaded(str(maps)) is True
+
+    maps.write_text(cann_line)
+    assert hif8_quant_fa.mindiesd_vendor_lib_loaded(str(maps)) is False
+    assert hif8_quant_fa.mindiesd_vendor_lib_loaded(str(tmp_path / "missing")) is False
 
 
 @pytest.mark.parametrize(("used", "total"), [(6, 10), (10, 10)])
