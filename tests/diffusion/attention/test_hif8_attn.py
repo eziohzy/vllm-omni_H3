@@ -341,28 +341,29 @@ def test_operator_failure_falls_back_and_strict_mode_raises(monkeypatch):
         _make_impl().forward_npu(query, key, value, _h3_metadata(6, 10))
 
 
-def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
-    """The operator must receive the dequantization scales, not bare codes.
+def _install_fake_operator(monkeypatch, recorded, *, dynamic_quant=None):
+    """Register fake ``torch_npu`` / ``cann_ops_transformer`` modules and reset the binding.
 
-    Encoding without handing the scale back is what silently drops the
-    magnitude of V, so this is checked against a fake operator package.
+    Operator calls land in ``recorded["op_calls"]``; the default fake encoder records its
+    arguments in ``recorded["encode"]``.
     """
-    recorded = {}
 
-    def fake_dynamic_quant(x, smooth_scales, group_index, dst_type, quant_mode, dst_type_max):
+    def default_dynamic_quant(x, smooth_scales, group_index, dst_type, quant_mode, dst_type_max):
         recorded["encode"] = {"dst_type": dst_type, "quant_mode": quant_mode, "dst_type_max": dst_type_max}
         return torch.zeros_like(x, dtype=torch.uint8), (x.float().abs().amax() / dst_type_max).view(1)
 
     fake_torch_npu = types.ModuleType("torch_npu")
-    fake_torch_npu.npu_dynamic_quant = fake_dynamic_quant
+    fake_torch_npu.npu_dynamic_quant = dynamic_quant or default_dynamic_quant
     monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
 
     def fake_op(q, k, v, q_scale, k_scale, v_scale, **kwargs):
-        recorded["op"] = {
-            "args": (q, k, v, q_scale, k_scale, v_scale),
-            "kwargs": kwargs,
-            "opp_path_during_call": os.environ.get("ASCEND_CUSTOM_OPP_PATH"),
-        }
+        recorded.setdefault("op_calls", []).append(
+            {
+                "args": (q, k, v, q_scale, k_scale, v_scale),
+                "kwargs": kwargs,
+                "opp_path_during_call": os.environ.get("ASCEND_CUSTOM_OPP_PATH"),
+            }
+        )
         return torch.zeros(q.shape, dtype=torch.bfloat16), None
 
     fake_op.MaskMode = types.SimpleNamespace(NO_MASK="NO_MASK")
@@ -388,6 +389,17 @@ def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
     monkeypatch.setattr(hif8_quant_fa, "_warmed", False)
     monkeypatch.setattr(hif8_quant_fa, "_fused_encode_ok", True)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/vendor/opp")
+    return fake_torch_npu
+
+
+def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
+    """The operator must receive the dequantization scales, not bare codes.
+
+    Encoding without handing the scale back is what silently drops the
+    magnitude of V, so this is checked against a fake operator package.
+    """
+    recorded = {}
+    _install_fake_operator(monkeypatch, recorded)
 
     query, key, value = _qkv(8)
     out = hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
@@ -396,11 +408,121 @@ def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
     assert out.dtype == torch.bfloat16
     assert recorded["encode"] == {"dst_type": 290, "quant_mode": "pertensor", "dst_type_max": 15.0}
 
-    codes, scales = recorded["op"]["args"][:3], recorded["op"]["args"][3:]
+    call = recorded["op_calls"][0]
+    codes, scales = call["args"][:3], call["args"][3:]
     assert [code.dtype for code in codes] == [torch.uint8] * 3
     for scale, tensor in zip(scales, (query, key, value)):
         torch.testing.assert_close(scale, (tensor.float().abs().amax() / 15.0).view(1))
-    assert recorded["op"]["kwargs"]["softmax_scale"] == 0.25
+    assert call["kwargs"]["softmax_scale"] == 0.25
     # The first call resolved the operator with a clean OPP path and restored it afterwards.
-    assert recorded["op"]["opp_path_during_call"] is None
+    assert call["opp_path_during_call"] is None
     assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == "/vendor/opp"
+
+
+def test_binding_only_clears_the_opp_path_for_the_first_call(monkeypatch):
+    recorded = {}
+    _install_fake_operator(monkeypatch, recorded)
+    query, key, value = _qkv(8)
+
+    hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
+    hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
+
+    assert [call["opp_path_during_call"] for call in recorded["op_calls"]] == [None, "/vendor/opp"]
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == "/vendor/opp"
+
+
+def test_binding_falls_back_to_the_reference_encoder_after_a_fused_failure(monkeypatch):
+    recorded = {}
+    attempts = []
+
+    def failing_dynamic_quant(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("fused encode unavailable")
+
+    _install_fake_operator(monkeypatch, recorded, dynamic_quant=failing_dynamic_quant)
+    cast_calls = []
+
+    def cast_to_fp8(x, dtype):
+        cast_calls.append((x, dtype))
+        return torch.zeros_like(x, dtype=torch.uint8)
+
+    fake_cd = types.ModuleType("torch_npu._C._cd")
+    fake_cd.cast_to_fp8 = cast_to_fp8
+    fake_cd.DType = types.SimpleNamespace(hifloat8="hifloat8")
+    fake_c = types.ModuleType("torch_npu._C")
+    fake_c._cd = fake_cd
+    monkeypatch.setitem(sys.modules, "torch_npu._C", fake_c)
+    monkeypatch.setitem(sys.modules, "torch_npu._C._cd", fake_cd)
+
+    query, key, value = _qkv(8)
+    hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
+    hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
+
+    # The fused encoder is tried once; the three-pass reference encoder takes over for good.
+    assert len(attempts) == 1
+    assert len(cast_calls) == 6
+    assert hif8_quant_fa._fused_encode_ok is False
+    assert all(dtype == "hifloat8" for _, dtype in cast_calls)
+    # x / (amax / 15) reaches cast_to_fp8, so the codes span the +-15 grid.
+    assert float(cast_calls[0][0].abs().max()) == pytest.approx(15.0, rel=1e-2)
+
+
+def test_is_available_is_false_without_the_operator_package(monkeypatch):
+    monkeypatch.setattr(hif8_quant_fa, "_quant_fa", None)
+    monkeypatch.setattr(hif8_quant_fa, "_quant_fa_metadata", None)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", types.ModuleType("cann_ops_transformer"))
+
+    assert hif8_quant_fa.is_available() is False
+
+
+def test_validate_available_reports_a_missing_operator_package(monkeypatch):
+    monkeypatch.setattr(hif8_quant_fa, "is_available", lambda: False)
+
+    with pytest.raises(ImportError, match="cann_ops_transformer"):
+        Hif8AttnBackend.validate_available()
+
+
+@pytest.mark.parametrize(
+    ("packed_padding", "expected"),
+    [
+        pytest.param(
+            PackedPaddingMetadata(
+                q_length=7, kv_length=7, cu_seqlens_q=torch.tensor([0, 7]), cu_seqlens_k=torch.tensor([0, 7])
+            ),
+            True,
+            id="canonical",
+        ),
+        pytest.param(
+            PackedPaddingMetadata(
+                q_length=7, kv_length=8, cu_seqlens_q=torch.tensor([0, 7]), cu_seqlens_k=torch.tensor([0, 8])
+            ),
+            False,
+            id="q-ne-kv",
+        ),
+        pytest.param(
+            PackedPaddingMetadata(
+                q_length=9, kv_length=9, cu_seqlens_q=torch.tensor([0, 4, 9]), cu_seqlens_k=torch.tensor([0, 4, 9])
+            ),
+            False,
+            id="three-entry-cu",
+        ),
+        pytest.param(
+            types.SimpleNamespace(
+                q_length=torch.tensor(7),
+                kv_length=torch.tensor(7),
+                cu_seqlens_q=torch.tensor([0, 7]),
+                cu_seqlens_k=torch.tensor([0, 7]),
+            ),
+            False,
+            id="tensor-lengths",
+        ),
+        pytest.param(
+            types.SimpleNamespace(q_length=7, kv_length=7, cu_seqlens_q=None, cu_seqlens_k=None),
+            False,
+            id="no-cu",
+        ),
+        pytest.param(object(), False, id="not-a-metadata"),
+    ],
+)
+def test_single_doc_packed_padding_predicate(packed_padding, expected):
+    assert hif8_attn._is_single_doc_packed_padding(packed_padding) is expected

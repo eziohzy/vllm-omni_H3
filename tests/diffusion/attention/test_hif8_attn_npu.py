@@ -118,3 +118,35 @@ def test_h3_packed_call_uses_hifloat8_and_backfills_padding():
     assert torch.equal(out[:, used:], torch.zeros_like(out[:, used:]))
     ref = _reference(query[:, :used].cpu(), key[:, :used].cpu(), value[:, :used].cpu(), _SCALE)
     assert _max_relative_error(out[:, :used].float().cpu(), ref) <= 0.15
+
+
+@requires_npu
+def test_call_survives_after_mindiesd_vendor_library_loads():
+    """The production failure mode, on hardware.
+
+    MindIE-SD's vendor op library exports ``aclnnQuantFlashAttnMetadataGetWorkspaceSize``
+    with a different ABI, and the quant_flash_attn extension binds to whichever
+    library is loaded first. Once the operator has been warmed, loading that
+    library no longer breaks the call; without the warm-up this segfaults.
+    """
+    import ctypes
+    import importlib.util
+    import pathlib
+
+    spec = importlib.util.find_spec("mindiesd")
+    if spec is None or spec.origin is None:
+        pytest.skip("MindIE-SD is not installed")
+    library = (
+        pathlib.Path(spec.origin).parent / "ops" / "vendors" / "aie_ascendc" / "op_api" / "lib" / "libcust_opapi.so"
+    )
+    if not library.exists():
+        pytest.skip(f"{library} is not present")
+
+    hif8_quant_fa.warm_up()  # a no-op when an earlier test already bound the operator
+    ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
+
+    torch.manual_seed(0)
+    query = torch.randn(1, 64, _HEADS, _HEAD_DIM, dtype=torch.bfloat16, device=_device())
+    out = hif8_quant_fa.quant_fa_forward(query, query, query, softmax_scale=_SCALE).float().cpu()
+
+    assert torch.isfinite(out).all()
