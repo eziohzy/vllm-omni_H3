@@ -126,11 +126,11 @@ def test_call_survives_after_mindiesd_vendor_library_loads():
     import pathlib
 
     spec = importlib.util.find_spec("mindiesd")
-    if spec is None or spec.origin is None:
+    origin = spec.origin if spec is not None else None
+    if origin is None:
         pytest.skip("MindIE-SD is not installed")
-    library = (
-        pathlib.Path(spec.origin).parent / "ops" / "vendors" / "aie_ascendc" / "op_api" / "lib" / "libcust_opapi.so"
-    )
+    assert origin is not None
+    library = pathlib.Path(origin).parent / "ops" / "vendors" / "aie_ascendc" / "op_api" / "lib" / "libcust_opapi.so"
     if not library.exists():
         pytest.skip(f"{library} is not present")
 
@@ -142,3 +142,33 @@ def test_call_survives_after_mindiesd_vendor_library_loads():
     out = hif8_quant_fa.quant_fa_forward(query, query, query, softmax_scale=_SCALE).float().cpu()
 
     assert torch.isfinite(out).all()
+
+
+@requires_npu
+def test_unsupported_call_falls_back_to_the_parent_path(monkeypatch):
+    """A guard miss must return the parent bf16 result, and strict mode must raise instead."""
+    hif8_attn._FALLBACK_LOGGED.clear()
+    torch.manual_seed(0)
+    device = _device()
+    impl = Hif8AttnImpl(
+        num_heads=_HEADS,
+        head_size=_HEAD_DIM,
+        softmax_scale=_SCALE,
+        causal=False,
+        num_kv_heads=_HEADS,
+        qkv_layout="BSND",
+    )
+    query = torch.randn(1, 64, _HEADS, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    key = torch.randn(1, 64, _HEADS, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    value = torch.randn(1, 64, _HEADS, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    metadata = AttentionMetadata(attn_mask=None, packed_padding=None, extra={"npu_attn_varlen": False})
+
+    out = impl.forward_npu(query, key, value, metadata)
+
+    assert hif8_attn._FALLBACK_LOGGED == {"ring sequence parallelism or non-H3 caller (npu_attn_varlen is not set)"}
+    parent = super(Hif8AttnImpl, impl).forward_npu(query, key, value, metadata)
+    assert torch.equal(out, parent)
+
+    monkeypatch.setenv("HIF8_ATTN_STRICT", "1")
+    with pytest.raises(RuntimeError, match="strict mode"):
+        impl.forward_npu(query, key, value, metadata)

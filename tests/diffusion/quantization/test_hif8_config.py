@@ -22,6 +22,7 @@ import torch
 from torch.nn import Module
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.factory import SUPPORTED_QUANTIZATION_METHODS
 from vllm_omni.quantization.hif8_config import (
@@ -35,6 +36,11 @@ from vllm_omni.quantization.hif8_config import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.fixture(autouse=True)
+def _npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +132,13 @@ def test_get_quant_method_dispatch() -> None:
     assert isinstance(skipped, UnquantizedLinearMethod)
 
 
+def test_get_quant_method_rejects_non_npu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+
+    with pytest.raises(NotImplementedError):
+        DiffusionHif8Config().get_quant_method(Mock(spec=LinearBase), "blocks.0.attn.qkv_proj")
+
+
 def test_hif8_scale_is_amax_over_anchor() -> None:
     weight = torch.tensor([[1.5, -3.0], [0.0, 2.0]], dtype=torch.bfloat16)
 
@@ -209,9 +222,9 @@ def test_wide_layer_fallback_accepts_positional_dimensions() -> None:
     assert layer.weight.shape == (wide, 8)
 
 
-def _stub_torch_npu(monkeypatch: pytest.MonkeyPatch, npu_quantize: Any = None) -> ModuleType:
+def _stub_torch_npu(monkeypatch: pytest.MonkeyPatch, npu_quantize: Any = None) -> Any:
     """Register a minimal torch_npu stand-in so the lazy import inside the config resolves."""
-    fake = ModuleType("torch_npu")
+    fake: Any = ModuleType("torch_npu")
     fake.hifloat8 = torch.uint8
     fake.npu_quantize = npu_quantize or (lambda x, scale, offset, dtype: torch.zeros_like(x, dtype=torch.uint8))
     monkeypatch.setitem(sys.modules, "torch_npu", fake)

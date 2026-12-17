@@ -51,17 +51,18 @@ For the internal selector, registry, and platform contract, see
 `HIF8_ATTN` encodes Q, K and V as HiFloat8 (per-tensor dynamic scale, anchor 15)
 and runs attention in CANN's `quant_flash_attn`. It implements dense,
 non-causal, multi-head attention over one packed document, which is what
-MiniMax-H3 produces outside ring sequence parallelism. Any other layout, an
-explicit mask, a head size the operator rejects, or a non-NPU platform falls
-back to the parent `FLASH_ATTN` bf16 path with one warning per reason; set
-`HIF8_ATTN_STRICT=1` to turn every fallback into an error while validating.
+MiniMax-H3 produces outside ring sequence parallelism. On a non-NPU platform the
+backend is rejected when it is resolved. On NPU, any other layout, an explicit
+mask or a head size the operator rejects falls back to the parent `FLASH_ATTN`
+bf16 path with one warning per reason; set `HIF8_ATTN_STRICT=1` to turn every
+fallback into an error while validating.
 
 The operator must be warmed once per process before MindIE-SD loads, because
 MindIE-SD's vendor library exports the same aclnn entry points with a different
 ABI. Spawned workers call
 `vllm_omni.platforms.npu.attention.hif8_quant_fa.warm_up()` from a
-`sitecustomize`; without it the backend raises on the first attention call
-instead of crashing.
+`sitecustomize`; without it the backend is rejected with a clear error while the
+model is being built, instead of crashing on the first attention call.
 
 ## Configuration
 

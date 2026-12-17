@@ -64,7 +64,7 @@ class Hif8AttnBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
-        """Fail before model construction when the operator cannot be used."""
+        """Reject the backend while the model is being built when the operator cannot be used."""
         from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
         if not hif8_quant_fa.is_available():
@@ -163,6 +163,7 @@ class Hif8AttnImpl(FlashAttentionImpl):
         if reason is not None:
             return self._fallback(reason, query, key, value, attn_metadata)
 
+        assert attn_metadata is not None
         packed = self._resolve_packed_seq_npu(query, key, attn_metadata.extra)
         if packed is None:
             return self._fallback(

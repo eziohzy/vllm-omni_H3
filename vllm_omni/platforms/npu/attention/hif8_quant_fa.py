@@ -47,7 +47,6 @@ logger = init_logger(__name__)
 
 ANCHOR = 15.0
 HIF8_DTYPE = 290
-SUPPORTED_HEAD_DIMS = (64, 72, 128, 256)
 
 _OPP_PATH_ENV = "ASCEND_CUSTOM_OPP_PATH"
 _warm_lock = threading.Lock()

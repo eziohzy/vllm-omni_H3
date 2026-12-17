@@ -56,6 +56,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.parameter import ModelWeightParameter
 
+from vllm_omni.platforms import current_omni_platform
+
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
@@ -175,17 +177,10 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
     ) -> bool:
         """Wide-layer fallback: keep the layer in bf16 when its width exceeds the kernel limit.
 
-        The limit is checked against the full ``output_size``. int8_config checks
-        the per-partition width instead, because that is what the kernel sees; at
-        TP > 1 the two disagree for widths between the limit and limit x TP. This
-        port keeps the validated HiF8 behaviour so the set of quantized layers
-        does not change; revisit the per-partition check separately.
-
-        The fallback weight is a ``ModelWeightParameter`` carrying the layer's
-        ``weight_loader`` so vLLM's TP-sharded loading lines up, and
-        ``layer.quant_method`` is swapped for ``UnquantizedLinearMethod`` so a
-        later ``apply`` takes the bf16 path instead of reading a missing
-        ``hif8_weight``.
+        The limit is checked against the full ``output_size``. The fallback weight is a
+        ``ModelWeightParameter`` carrying the layer's ``weight_loader`` so vLLM's TP-sharded loading
+        lines up, and ``layer.quant_method`` is swapped for ``UnquantizedLinearMethod`` so a later
+        ``apply`` takes the bf16 path instead of reading a missing ``hif8_weight``.
         """
         if output_size <= NPU_QUANT_MATMUL_MAX_OUT_FEATURES:
             return False
@@ -352,12 +347,9 @@ class DiffusionHif8Config(QuantizationConfig):
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> Optional["QuantizeMethodBase"]:
         """Return the quantization method for a layer prefix; allowlisted layers get
         UnquantizedLinearMethod.
-
-        This is the only dispatch entry for quantization methods (the framework calls it through
-        component_config.py). The old get_method() has been removed: it had drifted from
-        get_quant_method (allowlisted layers returned UnquantizedLinearMethod in one and None in
-        the other) and had no external callers.
         """
+        if not current_omni_platform.is_npu():
+            raise NotImplementedError("The current platform is not supported hif8 online quant.")
         if is_layer_skipped_hif8(prefix):
             return UnquantizedLinearMethod()
         return Hif8OnlineLinearMethod(self)

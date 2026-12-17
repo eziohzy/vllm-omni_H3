@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sys
 import types
+from typing import Any
 
 import pytest
 import torch
@@ -240,7 +241,7 @@ def test_mindiesd_vendor_lib_loaded_matches_only_mindiesd_paths(tmp_path):
 
 @pytest.mark.parametrize(("used", "total"), [(6, 10), (10, 10)])
 def test_h3_single_document_call_runs_the_hifloat8_path(monkeypatch, used, total):
-    calls = []
+    calls: list = []
     monkeypatch.setattr(hif8_quant_fa, "quant_fa_forward", _fake_quant_fa(calls))
     query, key, value = _qkv(total)
 
@@ -281,7 +282,7 @@ def test_h3_single_document_call_runs_the_hifloat8_path(monkeypatch, used, total
     ],
 )
 def test_unsupported_calls_fall_back_to_the_parent(monkeypatch, impl_kwargs, case, dtype, head_dim, reason):
-    calls = []
+    calls: list = []
     parent = _Recorder(_PARENT_RESULT)
     monkeypatch.setattr(hif8_quant_fa, "quant_fa_forward", _fake_quant_fa(calls))
     monkeypatch.setattr(FlashAttentionImpl, "forward_npu", parent)
@@ -350,7 +351,7 @@ def _install_fake_operator(monkeypatch, recorded, *, dynamic_quant=None):
         recorded["encode"] = {"dst_type": dst_type, "quant_mode": quant_mode, "dst_type_max": dst_type_max}
         return torch.zeros_like(x, dtype=torch.uint8), (x.float().abs().amax() / dst_type_max).view(1)
 
-    fake_torch_npu = types.ModuleType("torch_npu")
+    fake_torch_npu: Any = types.ModuleType("torch_npu")
     fake_torch_npu.npu_dynamic_quant = dynamic_quant or default_dynamic_quant
     monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
 
@@ -364,15 +365,15 @@ def _install_fake_operator(monkeypatch, recorded, *, dynamic_quant=None):
         )
         return torch.zeros(q.shape, dtype=torch.bfloat16), None
 
-    fake_op.MaskMode = types.SimpleNamespace(NO_MASK="NO_MASK")
-    fake_op_module = types.ModuleType("cann_ops_transformer.ops.attention.quant_flash_attn")
+    setattr(fake_op, "MaskMode", types.SimpleNamespace(NO_MASK="NO_MASK"))
+    fake_op_module: Any = types.ModuleType("cann_ops_transformer.ops.attention.quant_flash_attn")
     fake_op_module.quant_flash_attn = fake_op
     fake_op_module.quant_flash_attn_metadata = lambda **kwargs: ("metadata", kwargs)
-    fake_attention = types.ModuleType("cann_ops_transformer.ops.attention")
+    fake_attention: Any = types.ModuleType("cann_ops_transformer.ops.attention")
     fake_attention.quant_flash_attn = fake_op_module
-    fake_ops = types.ModuleType("cann_ops_transformer.ops")
+    fake_ops: Any = types.ModuleType("cann_ops_transformer.ops")
     fake_ops.attention = fake_attention
-    fake_root = types.ModuleType("cann_ops_transformer")
+    fake_root: Any = types.ModuleType("cann_ops_transformer")
     fake_root.ops = fake_ops
     for name, module in (
         ("cann_ops_transformer", fake_root),
@@ -396,7 +397,7 @@ def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
     Encoding without handing the scale back is what silently drops the
     magnitude of V, so this is checked against a fake operator package.
     """
-    recorded = {}
+    recorded: dict = {}
     _install_fake_operator(monkeypatch, recorded)
 
     query, key, value = _qkv(8)
@@ -417,7 +418,7 @@ def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
 
 
 def test_binding_only_clears_the_opp_path_for_the_first_call(monkeypatch):
-    recorded = {}
+    recorded: dict = {}
     _install_fake_operator(monkeypatch, recorded)
     query, key, value = _qkv(8)
 
@@ -429,7 +430,7 @@ def test_binding_only_clears_the_opp_path_for_the_first_call(monkeypatch):
 
 
 def test_binding_falls_back_to_the_reference_encoder_after_a_fused_failure(monkeypatch):
-    recorded = {}
+    recorded: dict = {}
     attempts = []
 
     def failing_dynamic_quant(*args, **kwargs):
@@ -443,10 +444,10 @@ def test_binding_falls_back_to_the_reference_encoder_after_a_fused_failure(monke
         cast_calls.append((x, dtype))
         return torch.zeros_like(x, dtype=torch.uint8)
 
-    fake_cd = types.ModuleType("torch_npu._C._cd")
+    fake_cd: Any = types.ModuleType("torch_npu._C._cd")
     fake_cd.cast_to_fp8 = cast_to_fp8
     fake_cd.DType = types.SimpleNamespace(hifloat8="hifloat8")
-    fake_c = types.ModuleType("torch_npu._C")
+    fake_c: Any = types.ModuleType("torch_npu._C")
     fake_c._cd = fake_cd
     monkeypatch.setitem(sys.modules, "torch_npu._C", fake_c)
     monkeypatch.setitem(sys.modules, "torch_npu._C._cd", fake_cd)
