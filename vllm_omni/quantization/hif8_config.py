@@ -1,42 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""HiFloat8 (HiF8) W8A8 online quantization for diffusion transformers on Ascend NPU.
+"""HiFloat8 (HiF8) W8A8 online quantization for the MiniMax-H3 DiT on Ascend NPU.
 
 Mirrors the DiffusionInt8Config / LinearMethodBase framework of
-``vllm_omni/quantization/int8_config.py`` (rather than a custom nn.Module), in a separate
-file so the INT8 path is left untouched.
-
-Site mapping (training-time fake quantization -> real quantization at A5 deployment):
-  W  trunk weights (qkv/out/fc1/fc2 x 50 layers = 200 linears) -> converted to HiF8 online at
-     load time (uint8 carrier + scale)
-  A  qkv_proj input activation                                 -> per-tensor dynamic quantization
-                                                                  (native matmul x1)
-  E  fc1 input activation                                      -> per-tensor dynamic quantization
-  F  post-SwiGLU -> fc2 input activation                        -> per-tensor dynamic quantization
-  C  O projection output                                        -> not quantized (the native matmul
-                                                                  emits bf16 directly, slightly better
-                                                                  than the training-time recipe)
-
-Site pruning: only qkv_proj/out_proj/fc1/fc2 are quantized (matching the 200 trunk linears used
-in training); adaln/patch/time_embedder/final_layer are not quantized (the is_layer_skipped_hif8
-allowlist).
-
-Quantization scheme: weights and activations each carry a single per-tensor scale anchored at
-15, ``scale = amax / 15``, and the code is ``cast_to_fp8(x / scale)``. Activations are quantized
-with ``npu_dynamic_quant(..., quant_mode="pertensor", dst_type_max=15)``; the default per-token
-mode does not match this scheme.
-
-Key APIs (measured on A5 / CANN 9.2.0):
-  torch_npu.hifloat8 (dtype code 290)
-  torch_npu.npu_quantize(x, scale, None, HIF8)
-  torch_npu.npu_quant_matmul(a_q, b_q, scale, pertoken_scale=..., x1_dtype=HIF8,
-                             x2_dtype=HIF8, output_dtype=torch.bfloat16)
-    scale          = weight scale (amax/15, shape [1] for per-tensor)
-    pertoken_scale = activation scale (1-D; shape [M] for per-token, and [M,1] is rejected on A5)
-
-HiF8 encoding path (A5 report section 3.6.1):
-  amax -> scale = amax/15 -> cast_to_fp8(x / scale, DType.hifloat8) -> .view(torch.uint8) + store scale
-  Round-trip error ~2.3%.
+``vllm_omni/quantization/int8_config.py`` in a separate file so the INT8 path is left
+untouched. Only the DiT trunk linears are quantized (``is_layer_skipped_hif8``); weights
+and activations each carry a single per-tensor scale anchored at 15.
 """
 
 from typing import TYPE_CHECKING, Any, Optional
