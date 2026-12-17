@@ -36,12 +36,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# ``quant_flash_attn`` from the default CANN package rejects other head sizes
-# with EZ9903.
 _SUPPORTED_HEAD_DIMS = (64, 72, 128, 256)
 
-# Keys in ``AttentionMetadata.extra`` that change what attention means. The
-# HiFloat8 path implements dense full attention only.
 _NON_DEFAULT_MODE_KEYS = (
     "vsa_h3_sparsity",
     "gate_compress",
@@ -50,8 +46,6 @@ _NON_DEFAULT_MODE_KEYS = (
     "minimax_h3_compact_reference_rows",
 )
 
-# Fallback reasons already logged in this process: a 50-layer DiT calls
-# attention thousands of times per request, so each reason is logged once.
 _FALLBACK_LOGGED: set[str] = set()
 
 
@@ -77,7 +71,6 @@ class Hif8AttnBackend(FlashAttentionBackend):
             raise ImportError(
                 "HIF8_ATTN needs torch_npu and cann_ops_transformer (CANN 9.2 or newer) on an Ascend NPU host"
             )
-        # A clear error here beats a segfault on the first attention call.
         hif8_quant_fa.check_can_warm()
 
 
@@ -101,20 +94,14 @@ class Hif8AttnImpl(FlashAttentionImpl):
             num_kv_heads=num_kv_heads,
             **kwargs,
         )
-        # The parent keeps neither of these (flash_attn.py stores only
-        # num_heads / causal / softmax_scale / qkv_layout).
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
 
-        # Bind the operator while the process still has only the default CANN
-        # libraries loaded. In a serve worker MindIE-SD is already loaded by the
-        # time the model is built, so this only succeeds when a sitecustomize
-        # warmed the operator at process start; otherwise it raises.
         from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
         hif8_quant_fa.warm_up()
 
-    def _unsupported_reason(self, query: torch.Tensor, attn_metadata: "AttentionMetadata | None") -> str | None:
+    def _unsupported_reason(self, query: torch.Tensor, attn_metadata: AttentionMetadata | None) -> str | None:
         """Why this call cannot use the HiFloat8 path, or ``None`` if it can.
 
         Reads host-side metadata only (shapes and Python ints): under serve the
@@ -155,7 +142,7 @@ class Hif8AttnImpl(FlashAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_metadata: "AttentionMetadata | None",
+        attn_metadata: AttentionMetadata | None,
     ) -> torch.Tensor:
         if os.environ.get("HIF8_ATTN_STRICT") == "1":
             raise RuntimeError(f"HIF8_ATTN strict mode: {reason}")
@@ -169,19 +156,18 @@ class Hif8AttnImpl(FlashAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_metadata: "AttentionMetadata | None" = None,
+        attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         """HiFloat8 attention when the call matches the supported contract."""
         reason = self._unsupported_reason(query, attn_metadata)
         if reason is not None:
             return self._fallback(reason, query, key, value, attn_metadata)
 
-        # Same single-document [real, pad] contract as the parent, resolved
-        # without a device sync: ([used_q, total_q], [used_k, total_k]) or
-        # ([total_q], [total_k]), or None.
         packed = self._resolve_packed_seq_npu(query, key, attn_metadata.extra)
         if packed is None:
-            return self._fallback("packed metadata is not a single [real, pad] document", query, key, value, attn_metadata)
+            return self._fallback(
+                "packed metadata is not a single [real, pad] document", query, key, value, attn_metadata
+            )
         used_q, used_k = packed[0][0], packed[1][0]
 
         from vllm_omni.platforms.npu.attention import hif8_quant_fa
@@ -197,7 +183,6 @@ class Hif8AttnImpl(FlashAttentionImpl):
             return self._fallback(f"quant_flash_attn failed: {type(exc).__name__}", query, key, value, attn_metadata)
 
         if used_q != query.shape[1]:
-            # The operator only wrote the real rows; padding rows come back as zeros.
             full = torch.zeros_like(query)
             full[:, :used_q] = out.to(query.dtype)
             return full

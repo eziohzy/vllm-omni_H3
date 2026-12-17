@@ -39,7 +39,6 @@ HiF8 encoding path (A5 report section 3.6.1):
   Round-trip error ~2.3%.
 """
 
-import os
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -62,18 +61,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-# Wide-layer fallback: the N limit of A5 npu_quant_matmul (65535 on 910B3, unknown on A5).
-NPU_QUANT_MATMUL_MAX_OUT_FEATURES = int(os.environ.get("HIF8_MAX_N", "65535"))
+NPU_QUANT_MATMUL_MAX_OUT_FEATURES = 65535
 
-# Top grid point (15) of the 3-bit grid, matching the training-time P_HIF8_SCALE.
 HIF8_ANCHOR = 15.0
 
-# Trunk linear layers that are quantized (matching the 200 linears used in training).
 HIF8_LINEAR_NAMES = ("qkv_proj", "out_proj", "fc1", "fc2")
-# Layers that are explicitly not quantized (allowlist).
 HIF8_SKIP_NAMES = (
     "adaln",
     "patch_embed",
@@ -111,11 +103,9 @@ def is_layer_skipped_hif8(prefix: str) -> bool:
     - The layer name must be one of HIF8_LINEAR_NAMES (qkv/out/fc1/fc2)
     - Allowlisted layers (adaln/patch/final, ...) are not quantized
     """
-    # The real prefix in the H3 DiT is ``blocks.N.attn.qkv_proj`` (MiniMaxH3DiTModel hard-codes
-    # prefix=f"blocks.{i}"), not transformer.blocks.*. Both are accepted.
     is_dit_trunk = ("transformer.blocks." in prefix) or prefix.startswith("blocks.")
     if not is_dit_trunk:
-        return True  # anything outside the DiT trunk is never quantized
+        return True
     last = prefix.split(".")[-1]
     if last not in HIF8_LINEAR_NAMES:
         return True
@@ -124,44 +114,10 @@ def is_layer_skipped_hif8(prefix: str) -> bool:
 
 def _hif8_scale(x: torch.Tensor, anchor: float = HIF8_ANCHOR) -> torch.Tensor:
     """Per-tensor weight scale = amax / anchor."""
-    # bfloat16 amax is not supported on CPU, so cast to float32 first (bf16 is native on NPU).
     xf = x.float() if x.device.type == "cpu" else x
     amax = xf.abs().amax()
-    # Guard against 0 / non-finite values.
     amax = torch.where(torch.isfinite(amax) & (amax > 0), amax, torch.ones_like(amax))
     return (amax / anchor).float()
-
-
-def _hif8_cache_dir() -> Optional[str]:
-    """Offline quantization cache directory (enabled when HIF8_WEIGHT_CACHE is set)."""
-    return os.environ.get("HIF8_WEIGHT_CACHE") or None
-
-
-def _hif8_cache_id() -> str:
-    """Cache owner id: distributed rank first, then the RANK environment variable, finally the NPU device."""
-    try:
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized():
-            return "rank%d" % dist.get_rank()
-    except Exception:
-        pass
-    for v in ("RANK", "VLLM_RANK"):
-        if os.environ.get(v) is not None:
-            return "rank%s" % os.environ[v]
-    try:
-        import torch_npu
-
-        return "dev%d" % torch_npu.npu.current_device()
-    except Exception:
-        return "dev0"
-
-
-def _hif8_cache_path(prefix: str) -> Optional[str]:
-    d = _hif8_cache_dir()
-    if not d or not prefix:
-        return None
-    return os.path.join(d, "%s_%s.pt" % (_hif8_cache_id(), prefix.replace("/", "_")))
 
 
 def _hif8_encode(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -175,7 +131,6 @@ def _hif8_encode(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """
     import torch_npu
 
-    # scale must be 1-D (A5 npu_quantize requires 1-D scales; a 0-D scalar raises EZ1001).
     if scale.dim() == 0:
         scale = scale.reshape(1)
     x_kn = x.t().contiguous()
@@ -183,9 +138,6 @@ def _hif8_encode(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return h.view(torch.uint8)
 
 
-# ---------------------------------------------------------------------------
-# Linear method (mirrors NPUInt8OnlineLinearMethod, but with HiF8 encoding)
-# ---------------------------------------------------------------------------
 class Hif8OnlineLinearMethod(LinearMethodBase):
     """A5-native HiF8 W8A8 linear: weights are converted to HiF8 at load time, activations are
     quantized per tensor dynamically.
@@ -198,9 +150,7 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.anchor = getattr(quant_config, "anchor", HIF8_ANCHOR)
         self._already_called_process_weights_after_loading = False
-        self._prefix: str | None = None  # injected by get_quant_method (offline cache key)
 
-    # -- Weight creation ----------------------------------------------------
     def create_weights(self, layer: LinearBase, *args, **kwargs) -> None:
         """Create the weight parameters: bf16 weight (with weight_loader) + scale.
 
@@ -305,71 +255,25 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
         if w.dtype != torch.bfloat16:
             w = w.to(torch.bfloat16)
         scale = _hif8_scale(w, self.anchor)
-
-        # Prefer the offline quantization cache (HIF8_WEIGHT_CACHE); on a hit, skip online quantization.
-        hif8 = None
-        cpath = _hif8_cache_path(self._prefix)
-        if cpath and os.path.exists(cpath):
-            try:
-                entry = torch.load(cpath, map_location="cpu")
-                _sc = float(entry["amax_scale"])
-                if (
-                    tuple(entry["shape"]) == tuple(w.shape)
-                    and abs(_sc - float(scale)) <= 1e-6 * max(1.0, float(scale))
-                    and float(entry.get("anchor", 0)) == float(self.anchor)
-                ):
-                    hif8 = entry["hif8"].to(w.device)
-                    logger.info("[hif8_cache] HIT %s", self._prefix)
-                else:
-                    logger.warning("[hif8_cache] STALE %s (shape/scale/anchor mismatch)", self._prefix)
-            except Exception as e:  # pragma: no cover
-                logger.warning("[hif8_cache] load failed %s: %r", self._prefix, e)
-        if hif8 is None:
-            hif8 = _hif8_encode(w, scale)
-            if cpath:
-                try:
-                    os.makedirs(os.path.dirname(cpath), exist_ok=True)
-                    torch.save(
-                        {
-                            "hif8": hif8.cpu(),
-                            "amax_scale": scale.cpu(),
-                            "shape": tuple(w.shape),
-                            "anchor": float(self.anchor),
-                        },
-                        cpath + ".tmp",
-                    )
-                    os.replace(cpath + ".tmp", cpath)
-                    logger.info("[hif8_cache] SAVE %s -> %s", self._prefix, cpath)
-                except Exception as e:  # pragma: no cover
-                    logger.warning("[hif8_cache] save failed %s: %r", self._prefix, e)
+        hif8 = _hif8_encode(w, scale)
         layer.register_parameter(
             "hif8_weight",
             torch.nn.Parameter(hif8, requires_grad=False),
         )
         layer.weight_scale.data.copy_(scale)
-        # Release the bf16 weight to save device memory (HiF8 weights 62 -> 43GiB, /1.44).
         if getattr(self.quant_config, "drop_bf16_weight", True):
-            # Replace it with an empty parameter so external code touching layer.weight does not
-            # trip the __setattr__ validation; apply only reads hif8_weight.
             layer.register_parameter(
                 "weight",
                 torch.nn.Parameter(torch.empty(0, dtype=torch.bfloat16), requires_grad=False),
             )
 
-    # -- Forward ------------------------------------------------------------
-    def apply(self, layer: LinearBase, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def apply(self, layer: LinearBase, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         """Per-tensor dynamic activation quantization -> npu_quant_matmul (x1/x2 both hif8)."""
         import torch_npu
 
         ori_shape = x.shape
         x = x.reshape(-1, ori_shape[-1])
 
-        # Per-tensor dynamic activation quantization: npu_dynamic_quant (fused amax+cast) matches
-        # the encoding primitive of hif8_qfa.py (dst_type=290=hifloat8, dst_type_max=15).
-        # quant_mode="pertensor" is required: the default (not passing it) is per-token (scale
-        # [M]), which does not match the per-tensor semantics of the training-side Spec section
-        # 3.2 (probes show pertensor is bit-identical to the manual amax/15 encoding). The weight
-        # likewise uses a single per-tensor scale (w_scale [1]).
         hif8_dtype = _hif8_dtype()
         a_q, a_scale = torch_npu.npu_dynamic_quant(
             x,
@@ -381,7 +285,6 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
         )
         a_q = a_q.contiguous()
 
-        # Weight scale (per-tensor [1]).
         w_scale = layer.weight_scale.float()
 
         out = torch_npu.npu_quant_matmul(
@@ -399,9 +302,6 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
         return out
 
 
-# ---------------------------------------------------------------------------
-# Config (mirrors DiffusionInt8Config(QuantizationConfig))
-# ---------------------------------------------------------------------------
 class DiffusionHif8Config(QuantizationConfig):
     """HiF8 quantization config for the H3 DiT (two-level injection: top-level symlink + inner
     FL2VA config).
@@ -422,7 +322,6 @@ class DiffusionHif8Config(QuantizationConfig):
         self.anchor = anchor
         self.drop_bf16_weight = drop_bf16_weight
 
-    # -- QuantizationConfig abstract methods (mirroring DiffusionInt8Config) --
     @classmethod
     def get_name(cls) -> QuantizationMethods:
         return "hif8"
@@ -461,9 +360,7 @@ class DiffusionHif8Config(QuantizationConfig):
         """
         if is_layer_skipped_hif8(prefix):
             return UnquantizedLinearMethod()
-        method = Hif8OnlineLinearMethod(self)
-        method._prefix = prefix
-        return method
+        return Hif8OnlineLinearMethod(self)
 
     def to_dict(self) -> dict[str, Any]:
         return {

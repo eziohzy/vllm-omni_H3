@@ -45,13 +45,8 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# HiFloat8 codes span +-15, the top grid point of the 3-bit mantissa used by
-# the training-side recipe. The dequantization scale is ``amax / ANCHOR``.
 ANCHOR = 15.0
-# ``torch_npu`` dtype code of HiFloat8 (``torch_npu.hifloat8``).
 HIF8_DTYPE = 290
-# ``quant_flash_attn`` from the default CANN package rejects other head sizes
-# with EZ9903.
 SUPPORTED_HEAD_DIMS = (64, 72, 128, 256)
 
 _OPP_PATH_ENV = "ASCEND_CUSTOM_OPP_PATH"
@@ -205,7 +200,7 @@ def warm_up() -> None:
         return
     check_can_warm()
 
-    import torch_npu
+    import torch_npu  # noqa: F401
 
     q = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16, device="npu")
     quant_fa_forward(q, q, q, softmax_scale=128**-0.5)

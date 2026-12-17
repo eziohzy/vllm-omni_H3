@@ -25,15 +25,12 @@ _HEAD_DIM = 128
 _SCALE = _HEAD_DIM**-0.5
 _PARENT_RESULT = "parent-bf16-output"
 
-# The fixture below replaces warm_up so that construction never touches a device;
-# tests that exercise warm_up itself call the original.
 _REAL_WARM_UP = hif8_quant_fa.warm_up
 
 
 @pytest.fixture(autouse=True)
 def _isolated_fallback_state(monkeypatch):
     monkeypatch.delenv("HIF8_ATTN_STRICT", raising=False)
-    # Construction warms the operator up on the NPU; a unit test must not touch a device.
     monkeypatch.setattr(hif8_quant_fa, "warm_up", lambda: None)
     hif8_attn._FALLBACK_LOGGED.clear()
     yield
@@ -144,7 +141,6 @@ def test_backend_is_an_opt_in_enum_member():
     assert Hif8AttnBackend.get_name() == "HIF8_ATTN"
     assert Hif8AttnBackend.get_impl_cls() is Hif8AttnImpl
     assert Hif8AttnBackend.supported_platforms == ("npu",)
-    # FLASH_ATTN still resolves to the stock backend and impl: nothing is overridden.
     assert DiffusionAttentionBackendEnum.FLASH_ATTN.get_class() is FlashAttentionBackend
     assert FlashAttentionBackend.get_impl_cls() is FlashAttentionImpl
 
@@ -230,7 +226,9 @@ def test_validate_available_fails_fast_when_mindiesd_is_already_loaded(monkeypat
 def test_mindiesd_vendor_lib_loaded_matches_only_mindiesd_paths(tmp_path):
     maps = tmp_path / "maps"
     cann_line = "7f00-7f01 r-xp 0 00:00 0 /cann/opp/vendors/batch_invariant/op_api/lib/libcust_opapi.so\n"
-    mindiesd_line = "7f02-7f03 r-xp 0 00:00 0 /site-packages/mindiesd/ops/vendors/aie_ascendc/op_api/lib/libcust_opapi.so\n"
+    mindiesd_line = (
+        "7f02-7f03 r-xp 0 00:00 0 /site-packages/mindiesd/ops/vendors/aie_ascendc/op_api/lib/libcust_opapi.so\n"
+    )
 
     maps.write_text(cann_line + mindiesd_line)
     assert hif8_quant_fa.mindiesd_vendor_lib_loaded(str(maps)) is True
@@ -414,7 +412,6 @@ def test_binding_hands_descale_and_softmax_scale_to_the_operator(monkeypatch):
     for scale, tensor in zip(scales, (query, key, value)):
         torch.testing.assert_close(scale, (tensor.float().abs().amax() / 15.0).view(1))
     assert call["kwargs"]["softmax_scale"] == 0.25
-    # The first call resolved the operator with a clean OPP path and restored it afterwards.
     assert call["opp_path_during_call"] is None
     assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == "/vendor/opp"
 
@@ -458,12 +455,10 @@ def test_binding_falls_back_to_the_reference_encoder_after_a_fused_failure(monke
     hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
     hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25)
 
-    # The fused encoder is tried once; the three-pass reference encoder takes over for good.
     assert len(attempts) == 1
     assert len(cast_calls) == 6
     assert hif8_quant_fa._fused_encode_ok is False
     assert all(dtype == "hifloat8" for _, dtype in cast_calls)
-    # x / (amax / 15) reaches cast_to_fp8, so the codes span the +-15 grid.
     assert float(cast_calls[0][0].abs().max()) == pytest.approx(15.0, rel=1e-2)
 
 

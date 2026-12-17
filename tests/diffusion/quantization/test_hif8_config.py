@@ -9,7 +9,7 @@ Coverage:
 - Factory registration
 - The per-tensor weight scale anchor (amax / 15)
 - Wide-layer fallback to UnquantizedLinearMethod
-- Weight encoding, post-load processing and the offline cache against a stubbed torch_npu
+- Weight encoding and post-load processing against a stubbed torch_npu
 """
 
 import sys
@@ -42,11 +42,6 @@ def _tp_rank(monkeypatch: pytest.MonkeyPatch) -> None:
     """``ModelWeightParameter`` reads the TP rank and world size when it is built; a unit test has no group."""
     monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
-
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
 
 
 def test_get_name() -> None:
@@ -93,30 +88,21 @@ def test_factory_builds_hif8() -> None:
     assert with_anchor.anchor == 7.0
 
 
-# ---------------------------------------------------------------------------
-# Layer scope
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("prefix", "quantized"),
     [
-        # DiT trunk linears: both the transformer.blocks.* form and the real blocks.* form.
         ("transformer.blocks.0.attn.qkv_proj", True),
         ("transformer.blocks.0.attn.out_proj", True),
         ("transformer.blocks.0.mlp.fc1", True),
         ("transformer.blocks.0.mlp.fc2", True),
         ("blocks.0.attn.qkv_proj", True),
         ("blocks.49.mlp.fc2", True),
-        # Trunk layers whose name is not one of the four quantized ones.
         ("transformer.blocks.0.adaln", False),
         ("blocks.0.adaln", False),
         ("transformer.blocks.0.attn.to_q", False),
-        # An allowlisted name anywhere in the prefix wins over the layer name.
         ("blocks.0.adaln.qkv_proj", False),
         ("transformer.blocks.0.time_embedder.fc1", False),
         ("transformer.blocks.0.patch_embed.fc2", False),
-        # Outside the DiT trunk.
         ("transformer.final_layer", False),
         ("transformer.final_layer.linear", False),
         ("text_encoder.blocks.0.attn.qkv_proj", False),
@@ -134,16 +120,10 @@ def test_get_quant_method_dispatch() -> None:
 
     method = config.get_quant_method(layer, "blocks.0.attn.qkv_proj")
     assert isinstance(method, Hif8OnlineLinearMethod)
-    assert method._prefix == "blocks.0.attn.qkv_proj"
     assert method.anchor == HIF8_ANCHOR
 
     skipped = config.get_quant_method(layer, "transformer.final_layer.linear")
     assert isinstance(skipped, UnquantizedLinearMethod)
-
-
-# ---------------------------------------------------------------------------
-# Weight scale
-# ---------------------------------------------------------------------------
 
 
 def test_hif8_scale_is_amax_over_anchor() -> None:
@@ -162,11 +142,6 @@ def test_hif8_scale_is_amax_over_anchor() -> None:
 )
 def test_hif8_scale_guards_zero_and_non_finite(weight: torch.Tensor) -> None:
     assert float(_hif8_scale(weight)) == pytest.approx(1.0 / HIF8_ANCHOR)
-
-
-# ---------------------------------------------------------------------------
-# Wide-layer fallback
-# ---------------------------------------------------------------------------
 
 
 def _create_weights(method: Hif8OnlineLinearMethod, layer: Module, output_size: int) -> None:
@@ -234,15 +209,10 @@ def test_wide_layer_fallback_accepts_positional_dimensions() -> None:
     assert layer.weight.shape == (wide, 8)
 
 
-# ---------------------------------------------------------------------------
-# NPU paths against a stubbed torch_npu
-# ---------------------------------------------------------------------------
-
-
 def _stub_torch_npu(monkeypatch: pytest.MonkeyPatch, npu_quantize: Any = None) -> ModuleType:
     """Register a minimal torch_npu stand-in so the lazy import inside the config resolves."""
     fake = ModuleType("torch_npu")
-    fake.hifloat8 = torch.uint8  # stands in for dtype code 290
+    fake.hifloat8 = torch.uint8
     fake.npu_quantize = npu_quantize or (lambda x, scale, offset, dtype: torch.zeros_like(x, dtype=torch.uint8))
     monkeypatch.setitem(sys.modules, "torch_npu", fake)
     return fake
@@ -288,7 +258,6 @@ def test_encode_transposes_weight_and_reshapes_scale(monkeypatch: pytest.MonkeyP
 @pytest.mark.parametrize("drop_bf16_weight", [True, False])
 def test_process_weights_after_loading(monkeypatch: pytest.MonkeyPatch, drop_bf16_weight: bool) -> None:
     _stub_torch_npu(monkeypatch)
-    monkeypatch.delenv("HIF8_WEIGHT_CACHE", raising=False)
     config = DiffusionHif8Config(drop_bf16_weight=drop_bf16_weight)
     method = config.get_quant_method(None, "blocks.0.attn.qkv_proj")
     weight = torch.tensor([[1.5, -3.0], [0.0, 2.0]], dtype=torch.bfloat16)
@@ -300,40 +269,8 @@ def test_process_weights_after_loading(monkeypatch: pytest.MonkeyPatch, drop_bf1
     assert layer.hif8_weight.dtype == torch.uint8
     assert float(layer.weight_scale) == pytest.approx(3.0 / 15.0)
     assert layer.weight.numel() == (0 if drop_bf16_weight else weight.numel())
-    # A second call is a no-op.
     method.process_weights_after_loading(layer)
     assert layer.weight.numel() == (0 if drop_bf16_weight else weight.numel())
-
-
-def test_offline_weight_cache_hit_skips_encoding(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    encode_calls: list[int] = []
-
-    def npu_quantize(x, scale, offset, dtype):
-        encode_calls.append(1)
-        return torch.zeros_like(x, dtype=torch.uint8)
-
-    _stub_torch_npu(monkeypatch, npu_quantize)
-    monkeypatch.setenv("HIF8_WEIGHT_CACHE", str(tmp_path))
-    monkeypatch.delenv("RANK", raising=False)
-    monkeypatch.delenv("VLLM_RANK", raising=False)
-    config = DiffusionHif8Config()
-    weight = torch.tensor([[1.5, -3.0], [0.0, 2.0]], dtype=torch.bfloat16)
-    prefix = "blocks.0.attn.qkv_proj"
-
-    first_method = config.get_quant_method(None, prefix)
-    first = _make_layer(first_method, weight)
-    first_method.process_weights_after_loading(first)
-    assert len(encode_calls) == 1
-
-    # A fresh method for the same prefix and weight is served from the cache.
-    second_method = config.get_quant_method(None, prefix)
-    second = _make_layer(second_method, weight)
-    second_method.process_weights_after_loading(second)
-
-    assert len(encode_calls) == 1
-    assert len(list(tmp_path.glob("*.pt"))) == 1
-    assert not list(tmp_path.glob("*.tmp"))
-    assert torch.equal(second.hif8_weight, first.hif8_weight)
 
 
 def test_apply_uses_per_tensor_activation_quantization(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,7 +312,6 @@ def test_apply_uses_per_tensor_activation_quantization(monkeypatch: pytest.Monke
     assert matmul_kwargs["x2_dtype"] is fake.hifloat8
     assert matmul_kwargs["output_dtype"] is torch.bfloat16
 
-    # The bias is added in bf16 after the matmul and the leading dims are restored.
     assert out.shape == (2, 3, 16)
     assert out.dtype == torch.bfloat16
     assert torch.equal(out, torch.ones(2, 3, 16, dtype=torch.bfloat16))

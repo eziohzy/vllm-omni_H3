@@ -44,6 +44,24 @@ For the internal selector, registry, and platform contract, see
 | `FASTVIDEO_VSA` | Block sparse | FastVideo variable sparse self-attention for FastWan2.2-TI2V-5B and FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
 | `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch. CUDA uses FlashAttention; Ascend NPU uses `npu_fusion_attention` | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | `SLA_ATTN` | Sparse + linear | MindIE-SD BF16/FP8 sparse branch and a learned linear correction on MiniMax-H3, Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
+| `HIF8_ATTN` | Quantized | HiFloat8 Q/K/V attention through CANN `quant_flash_attn` for MiniMax-H3, Ascend NPU | [HiF8 Attention](#hif8_attn) |
+
+### HIF8_ATTN
+
+`HIF8_ATTN` encodes Q, K and V as HiFloat8 (per-tensor dynamic scale, anchor 15)
+and runs attention in CANN's `quant_flash_attn`. It implements dense,
+non-causal, multi-head attention over one packed document, which is what
+MiniMax-H3 produces outside ring sequence parallelism. Any other layout, an
+explicit mask, a head size the operator rejects, or a non-NPU platform falls
+back to the parent `FLASH_ATTN` bf16 path with one warning per reason; set
+`HIF8_ATTN_STRICT=1` to turn every fallback into an error while validating.
+
+The operator must be warmed once per process before MindIE-SD loads, because
+MindIE-SD's vendor library exports the same aclnn entry points with a different
+ABI. Spawned workers call
+`vllm_omni.platforms.npu.attention.hif8_quant_fa.warm_up()` from a
+`sitecustomize`; without it the backend raises on the first attention call
+instead of crashing.
 
 ## Configuration
 

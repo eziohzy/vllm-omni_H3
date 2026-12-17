@@ -16,9 +16,7 @@ from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
 
-requires_npu = pytest.mark.skipif(
-    not current_omni_platform.is_npu(), reason="HiFloat8 attention requires Ascend NPU"
-)
+requires_npu = pytest.mark.skipif(not current_omni_platform.is_npu(), reason="HiFloat8 attention requires Ascend NPU")
 
 _HEADS = 4
 _HEAD_DIM = 128
@@ -71,10 +69,6 @@ def test_matches_bf16_reference():
     out = hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=_SCALE).float().cpu()
     ref = _reference(query.cpu(), key.cpu(), value.cpu(), _SCALE)
 
-    # Cosine similarity is dominated by the mean and hides softmax distortion.
-    # On random inputs a correct encode measures cos ~0.9985 and a largest error
-    # of about 9% of the output scale; dropping a dequantization scale moves
-    # that error past 100%.
     assert torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0) >= 0.99
     assert _max_relative_error(out, ref) <= 0.15
 
@@ -98,9 +92,7 @@ def test_h3_packed_call_uses_hifloat8_and_backfills_padding():
     cu = torch.tensor([0, used, total], dtype=torch.int32, device=device)
     metadata = AttentionMetadata(
         attn_mask=None,
-        packed_padding=PackedPaddingMetadata(
-            q_length=used, kv_length=used, cu_seqlens_q=cu[:2], cu_seqlens_k=cu[:2]
-        ),
+        packed_padding=PackedPaddingMetadata(q_length=used, kv_length=used, cu_seqlens_q=cu[:2], cu_seqlens_k=cu[:2]),
         extra={
             "cu_seqlens_q": cu,
             "cu_seqlens_k": cu,
@@ -142,7 +134,7 @@ def test_call_survives_after_mindiesd_vendor_library_loads():
     if not library.exists():
         pytest.skip(f"{library} is not present")
 
-    hif8_quant_fa.warm_up()  # a no-op when an earlier test already bound the operator
+    hif8_quant_fa.warm_up()
     ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
 
     torch.manual_seed(0)
