@@ -36,6 +36,7 @@ segfaulting once MindIE-SD is in the process.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -153,11 +154,91 @@ def _encode_per_tensor(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.view(torch.uint8).contiguous(), scale.view(1).contiguous()
 
 
-def _forward(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float) -> torch.Tensor:
+_DEFAULT_RHT_SEED = 1234  # MiniMax-H3 训练契约的默认值。
+_RHT_MAT_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _validate_rht_options(head_dim: int, rht: bool, threshold: float) -> float:
+    if not isinstance(rht, bool):
+        raise ValueError(f"HIF8_ATTN quant.rht must be a bool; got {rht!r}.")
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"HIF8_ATTN quant.rht_threshold must be finite and >= 0; got {threshold!r}.") from exc
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError(f"HIF8_ATTN quant.rht_threshold must be finite and >= 0; got {threshold!r}.")
+    if rht and (head_dim <= 0 or head_dim & (head_dim - 1)):
+        raise ValueError(f"HIF8_ATTN quant.rht requires a power-of-two head size; got {head_dim}.")
+    return threshold
+
+
+def _validate_rht_seed(seed: int) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"HIF8_ATTN quant.rht_seed must be an integer; got {seed!r}.")
+    return seed
+
+
+def _hadamard_matrix(head_dim: int, device: torch.device) -> torch.Tensor:
+    matrix = torch.ones(1, 1, device=device, dtype=torch.float32)
+    while matrix.shape[0] < head_dim:
+        matrix = torch.cat(
+            [torch.cat([matrix, matrix], dim=1), torch.cat([matrix, -matrix], dim=1)],
+            dim=0,
+        )
+    return matrix
+
+
+def _rht_mat(
+    head_dim: int, device: torch.device, dtype: torch.dtype, seed: int = _DEFAULT_RHT_SEED
+) -> torch.Tensor:
+    """Build and cache the training-compatible diag(signs) @ H / sqrt(D)."""
+    key = (head_dim, seed, device, dtype)
+    matrix = _RHT_MAT_CACHE.get(key)
+    if matrix is None:
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        signs = (torch.randint(0, 2, (head_dim,), generator=generator) * 2 - 1).to(
+            device=device, dtype=torch.float32
+        )
+        matrix = torch.diag(signs).matmul(_hadamard_matrix(head_dim, device)).div_(math.sqrt(head_dim)).to(dtype)
+        _RHT_MAT_CACHE[key] = matrix
+    return matrix
+
+
+def _rht_select_bsnd(
+    query: torch.Tensor, key: torch.Tensor, threshold: float, seed: int = _DEFAULT_RHT_SEED
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate outlier heads after RoPE and before quantization; V is not rotated."""
+    with torch.no_grad():
+        query_amax = query.detach().abs().amax(dim=(0, 1, 3))
+        key_amax = key.detach().abs().amax(dim=(0, 1, 3))
+        head_amax = torch.maximum(query_amax, key_amax)
+        selected = head_amax > threshold * head_amax.median()
+    matrix = _rht_mat(query.shape[-1], query.device, query.dtype, seed)
+    selected = selected.view(1, 1, -1, 1)
+
+    def apply(tensor: torch.Tensor) -> torch.Tensor:
+        return torch.where(selected, torch.matmul(tensor, matrix), tensor)
+
+    return apply(query), apply(key)
+
+
+def _forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    softmax_scale: float,
+    rht: bool = False,
+    rht_threshold: float = 0.0,
+    rht_seed: int = _DEFAULT_RHT_SEED,
+) -> torch.Tensor:
     batch, seq_q, heads_q, head_dim = query.shape
     heads_kv = key.shape[2]
     seq_kv = key.shape[1]
 
+    rht_threshold = _validate_rht_options(head_dim, rht, rht_threshold)
+    rht_seed = _validate_rht_seed(rht_seed)
+    if rht:
+        query, key = _rht_select_bsnd(query, key, rht_threshold, rht_seed)
     q_codes, q_scale = _encode_per_tensor(query)
     k_codes, k_scale = _encode_per_tensor(key)
     v_codes, v_scale = _encode_per_tensor(value)
@@ -228,6 +309,9 @@ def quant_fa_forward(
     value: torch.Tensor,
     *,
     softmax_scale: float,
+    rht: bool = False,
+    rht_threshold: float = 0.0,
+    rht_seed: int = _DEFAULT_RHT_SEED,
 ) -> torch.Tensor:
     """HiFloat8-QKV attention over BSND bf16 inputs; returns BSND bf16.
 
@@ -238,13 +322,19 @@ def quant_fa_forward(
     """
     global _warmed
     if _warmed:
-        return _forward(query, key, value, softmax_scale)
+        return _forward(
+            query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed
+        )
     with _warm_lock:
         if _warmed:
-            return _forward(query, key, value, softmax_scale)
+            return _forward(
+                query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed
+            )
         saved = os.environ.pop(_OPP_PATH_ENV, None)
         try:
-            out = _forward(query, key, value, softmax_scale)
+            out = _forward(
+                query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed
+            )
         finally:
             if saved is not None:
                 os.environ[_OPP_PATH_ENV] = saved

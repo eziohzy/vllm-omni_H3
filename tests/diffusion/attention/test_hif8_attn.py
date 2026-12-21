@@ -17,6 +17,7 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, P
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.hif8_attn import Hif8AttnBackend, Hif8AttnImpl
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+from vllm_omni.diffusion.data import AttentionSpec
 from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -129,8 +130,18 @@ def _metadata_cases() -> dict[str, AttentionMetadata]:
 
 
 def _fake_quant_fa(calls):
-    def forward(query, key, value, *, softmax_scale):
-        calls.append({"q": query, "k": key, "v": value, "softmax_scale": softmax_scale})
+    def forward(query, key, value, *, softmax_scale, rht, rht_threshold, rht_seed):
+        calls.append(
+            {
+                "q": query,
+                "k": key,
+                "v": value,
+                "softmax_scale": softmax_scale,
+                "rht": rht,
+                "rht_threshold": rht_threshold,
+                "rht_seed": rht_seed,
+            }
+        )
         return torch.zeros_like(query)
 
     return forward
@@ -283,6 +294,9 @@ def test_h3_single_document_call_runs_the_hifloat8_path(monkeypatch, used, total
     assert calls[0]["k"].shape == (1, used, _HEADS, _HEAD_DIM)
     assert calls[0]["v"].shape == (1, used, _HEADS, _HEAD_DIM)
     assert calls[0]["softmax_scale"] == _SCALE
+    assert calls[0]["rht"] is False
+    assert calls[0]["rht_threshold"] == 0.0
+    assert calls[0]["rht_seed"] == 1234
     assert out.shape == query.shape
     assert torch.equal(out[:, used:], torch.zeros_like(out[:, used:]))
     assert hif8_attn._FALLBACK_LOGGED == set()
@@ -380,6 +394,7 @@ def _install_fake_operator(monkeypatch, recorded, *, dynamic_quant=None):
 
     def default_dynamic_quant(x, smooth_scales, group_index, dst_type, quant_mode, dst_type_max):
         recorded["encode"] = {"dst_type": dst_type, "quant_mode": quant_mode, "dst_type_max": dst_type_max}
+        recorded.setdefault("encode_inputs", []).append(x.clone())
         return torch.zeros_like(x, dtype=torch.uint8), (x.float().abs().amax() / dst_type_max).view(1)
 
     fake_torch_npu: Any = types.ModuleType("torch_npu")
@@ -553,3 +568,154 @@ def test_validate_available_reports_a_missing_operator_package(monkeypatch):
 )
 def test_single_doc_packed_padding_predicate(packed_padding, expected):
     assert hif8_attn._is_single_doc_packed_padding(packed_padding) is expected
+
+
+def test_rht_config_is_serialized_and_forwarded(monkeypatch):
+    quant = {"rht": True, "rht_threshold": 0.5, "rht_seed": 7}
+    spec = AttentionSpec(backend="HIF8_ATTN", quant=quant)
+    assert spec.backend_kwargs() == {"quant": quant}
+
+    calls: list = []
+    monkeypatch.setattr(hif8_quant_fa, "quant_fa_forward", _fake_quant_fa(calls))
+    query, key, value = _qkv(10)
+    impl = _make_impl(backend_kwargs=spec.backend_kwargs())
+
+    impl.forward_npu(query, key, value, _h3_metadata(6, 10))
+
+    assert impl.rht is True
+    assert impl.rht_threshold == 0.5
+    assert impl.rht_seed == 7
+    assert calls[0]["rht"] is True
+    assert calls[0]["rht_threshold"] == 0.5
+    assert calls[0]["rht_seed"] == 7
+
+
+def test_rht_quant_rejects_other_backends():
+    with pytest.raises(ValueError, match="require the HIF8_ATTN backend"):
+        AttentionSpec(backend="FLASH_ATTN", quant={"rht": True})
+
+
+@pytest.mark.parametrize("threshold", [-1.0, float("nan"), float("inf"), float("-inf")])
+def test_rht_threshold_must_be_finite_and_nonnegative(threshold):
+    backend_kwargs = {"quant": {"rht": True, "rht_threshold": threshold}}
+    with pytest.raises(ValueError, match="rht_threshold"):
+        _make_impl(backend_kwargs=backend_kwargs)
+    with pytest.raises(ValueError, match="rht_threshold"):
+        AttentionSpec(backend="HIF8_ATTN", quant=backend_kwargs["quant"])
+
+
+@pytest.mark.parametrize("seed", [1234.0, "1234", True])
+def test_rht_seed_must_be_an_integer(seed):
+    backend_kwargs = {"quant": {"rht": True, "rht_seed": seed}}
+    with pytest.raises(ValueError, match="rht_seed"):
+        _make_impl(backend_kwargs=backend_kwargs)
+    with pytest.raises(TypeError, match="rht_seed"):
+        AttentionSpec(backend="HIF8_ATTN", quant=backend_kwargs["quant"])
+
+
+def test_rht_rejects_a_non_power_of_two_head_size_at_construction():
+    with pytest.raises(ValueError, match="power-of-two head size; got 72"):
+        _make_impl(head_size=72, backend_kwargs={"quant": {"rht": True}})
+
+
+def test_rht_fp32_matrix_is_orthogonal_and_preserves_scores():
+    matrix = hif8_quant_fa._rht_mat(8, torch.device("cpu"), torch.float32)
+    assert hif8_quant_fa._rht_mat(8, torch.device("cpu"), torch.float32) is matrix
+    seeded_matrix = hif8_quant_fa._rht_mat(8, torch.device("cpu"), torch.float32, seed=7)
+    assert seeded_matrix is not matrix
+    assert hif8_quant_fa._rht_mat(8, torch.device("cpu"), torch.float32, seed=7) is seeded_matrix
+    assert not torch.equal(seeded_matrix, matrix)
+    torch.testing.assert_close(matrix.T @ matrix, torch.eye(8), rtol=1e-6, atol=1e-6)
+
+    query, key, _ = _qkv(6, dtype=torch.float32, head_dim=8)
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold=0.0)
+
+    torch.testing.assert_close(rotated_query, query @ matrix, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(rotated_key, key @ matrix, rtol=1e-6, atol=1e-6)
+    scores = torch.einsum("bshd,bthd->bhst", query, key)
+    rotated_scores = torch.einsum("bshd,bthd->bhst", rotated_query, rotated_key)
+    torch.testing.assert_close(rotated_scores, scores, rtol=1e-5, atol=2e-5)
+
+
+def _reference_rht_bnsd(query, key, threshold):
+    query = query.permute(0, 2, 1, 3)
+    key = key.permute(0, 2, 1, 3)
+    query_amax = query.abs().amax(dim=(0, 2, 3))
+    key_amax = key.abs().amax(dim=(0, 2, 3))
+    head_amax = torch.maximum(query_amax, key_amax)
+    selected = (head_amax > threshold * head_amax.median()).view(1, -1, 1, 1)
+    matrix = hif8_quant_fa._rht_mat(query.shape[-1], query.device, query.dtype)
+
+    def apply(tensor):
+        return torch.where(selected, tensor @ matrix, tensor).permute(0, 2, 1, 3)
+
+    return apply(query), apply(key)
+
+
+def test_rht_bsnd_matches_the_training_bnsd_reduction_and_selection():
+    query, key, _ = _qkv(6, dtype=torch.float32, head_dim=8)
+    query[:, :, 2, :] *= 16
+    key[:, :, 2, :] *= 16
+
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold=2.0)
+    expected_query, expected_key = _reference_rht_bnsd(query, key, threshold=2.0)
+
+    torch.testing.assert_close(rotated_query, expected_query, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(rotated_key, expected_key, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("magnitudes", "threshold", "selected_heads"),
+    [
+        pytest.param([1, 1, 8, 1], 2.0, {2}, id="outlier"),
+        pytest.param([1, 2, 3, 4], 1.5, {3}, id="even-head-lower-median"),
+    ],
+)
+def test_rht_rotates_only_selected_heads(magnitudes, threshold, selected_heads):
+    query = torch.zeros(1, 3, _HEADS, 8)
+    key = torch.zeros_like(query)
+    for head, magnitude in enumerate(magnitudes):
+        query[0, 0, head, 0] = magnitude
+        key[0, 1, head, 0] = magnitude
+
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold)
+
+    for head in range(_HEADS):
+        if head in selected_heads:
+            assert not torch.equal(rotated_query[:, :, head], query[:, :, head])
+            assert not torch.equal(rotated_key[:, :, head], key[:, :, head])
+        else:
+            assert torch.equal(rotated_query[:, :, head], query[:, :, head])
+            assert torch.equal(rotated_key[:, :, head], key[:, :, head])
+
+
+def test_rht_empty_selection_and_all_zero_inputs_are_unchanged():
+    query, key, _ = _qkv(6, dtype=torch.float32, head_dim=8)
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold=1e9)
+    assert torch.equal(rotated_query, query)
+    assert torch.equal(rotated_key, key)
+
+    query.zero_()
+    key.zero_()
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold=0.0)
+    assert torch.equal(rotated_query, query)
+    assert torch.equal(rotated_key, key)
+
+
+def test_rht_recomputes_quant_scales_and_leaves_value_untouched(monkeypatch):
+    recorded: dict = {}
+    _install_fake_operator(monkeypatch, recorded)
+    query, key, value = _qkv(8, dtype=torch.float32, head_dim=8)
+
+    hif8_quant_fa.quant_fa_forward(query, key, value, softmax_scale=0.25, rht=True, rht_seed=7)
+
+    matrix = hif8_quant_fa._rht_mat(8, query.device, query.dtype, seed=7)
+    expected_inputs = (query @ matrix, key @ matrix, value)
+    assert len(recorded["encode_inputs"]) == 3
+    for actual, expected in zip(recorded["encode_inputs"], expected_inputs):
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    assert torch.equal(recorded["encode_inputs"][2], value)
+
+    scales = recorded["op_calls"][0]["args"][3:]
+    for scale, tensor in zip(scales, expected_inputs):
+        torch.testing.assert_close(scale, (tensor.float().abs().amax() / 15.0).view(1))

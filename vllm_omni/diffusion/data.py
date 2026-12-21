@@ -2624,6 +2624,9 @@ class AttnQuantSpec:
     fp8_fa_mode: str | None = None
     mxfp4_scale_alg: int | None = None
     mxfp4_dst_type_max: float | None = None
+    rht: bool | None = None
+    rht_threshold: float | None = None
+    rht_seed: int | None = None
 
     _VALID_DTYPES = frozenset({"float16", "bfloat16", "int8", "fp8_e4m3"})
     _VALID_BLOCK_SIZES = frozenset({1, 4, 16})
@@ -2648,6 +2651,13 @@ class AttnQuantSpec:
             raise ValueError(
                 f"quant.fp8_fa_mode={self.fp8_fa_mode!r} unsupported; use one of {sorted(self._VALID_FP8_FA_MODES)}."
             )
+        if self.rht is not None and not isinstance(self.rht, bool):
+            raise TypeError(f"Expected bool for quant.rht, got {type(self.rht)!r}")
+        self.rht_threshold = _in_range(self.rht_threshold, "quant.rht_threshold", 0.0, None)
+        if self.rht_seed is not None and (
+            isinstance(self.rht_seed, bool) or not isinstance(self.rht_seed, int)
+        ):
+            raise TypeError(f"Expected int for quant.rht_seed, got {type(self.rht_seed)!r}")
 
     @property
     def enabled(self) -> bool:
@@ -2661,6 +2671,9 @@ class AttnQuantSpec:
                 self.fp8_fa_mode,
                 self.mxfp4_scale_alg,
                 self.mxfp4_dst_type_max,
+                self.rht,
+                self.rht_threshold,
+                self.rht_seed,
             )
         )
 
@@ -2830,10 +2843,10 @@ class AttentionSpec:
             )
         if self.quant is not None:
             q = self.quant
-            if self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN", "FLASH_ATTN"):
+            if self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN", "FLASH_ATTN", "HIF8_ATTN"):
                 raise ValueError(
-                    f"quant is only supported by the TRTLLM_ATTN, FLASHINFER_ATTN and FLASH_ATTN backends, but "
-                    f"backend={self.backend!r}. Remove quant or set a supported backend."
+                    f"quant is only supported by the TRTLLM_ATTN, FLASHINFER_ATTN, FLASH_ATTN and HIF8_ATTN "
+                    f"backends, but backend={self.backend!r}. Remove quant or set a supported backend."
                 )
             if self.backend.upper() == "FLASH_ATTN":
                 if q.dtype_qk is not None or q.dtype_vo is not None or q.flashinfer_backend is not None:
@@ -2848,6 +2861,26 @@ class AttentionSpec:
                 or q.mxfp4_dst_type_max is not None
             ):
                 raise ValueError("MindIE quant options require the FLASH_ATTN backend.")
+            if self.backend.upper() == "HIF8_ATTN":
+                if (
+                    any(
+                        value is not None
+                        for value in (
+                            q.dtype_qk,
+                            q.dtype_vo,
+                            q.flashinfer_backend,
+                            q.precision,
+                            q.fp8_fa_mode,
+                            q.mxfp4_scale_alg,
+                            q.mxfp4_dst_type_max,
+                        )
+                    )
+                    or q.q_block_size != 1
+                    or q.k_block_size != 16
+                ):
+                    raise ValueError("HIF8_ATTN quant supports only rht, rht_threshold and rht_seed.")
+            elif q.rht is not None or q.rht_threshold is not None or q.rht_seed is not None:
+                raise ValueError("RHT quant options require the HIF8_ATTN backend.")
         if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
             raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton or xpu")
         if self.fastvideo_vsa_precision not in ("bf16", "sage"):
@@ -2923,6 +2956,12 @@ class AttentionSpec:
                 value = getattr(q, name)
                 if value is not None:
                     quant_kw[name] = value
+            if q.rht is not None:
+                quant_kw["rht"] = q.rht
+            if q.rht_threshold is not None:
+                quant_kw["rht_threshold"] = q.rht_threshold
+            if q.rht_seed is not None:
+                quant_kw["rht_seed"] = q.rht_seed
             if quant_kw:
                 kw["quant"] = quant_kw
         if self.fastvideo_vsa_topk is not None:
