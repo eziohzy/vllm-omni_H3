@@ -702,6 +702,14 @@ def test_rht_empty_selection_and_all_zero_inputs_are_unchanged():
     assert torch.equal(rotated_key, key)
 
 
+def test_rht_empty_tensors_are_returned_unchanged():
+    query = torch.zeros(0, 4, _HEADS, 8)
+    key = torch.zeros(0, 4, _HEADS, 8)
+    rotated_query, rotated_key = hif8_quant_fa._rht_select_bsnd(query, key, threshold=0.0)
+    assert rotated_query is query
+    assert rotated_key is key
+
+
 def test_rht_recomputes_quant_scales_and_leaves_value_untouched(monkeypatch):
     recorded: dict = {}
     _install_fake_operator(monkeypatch, recorded)

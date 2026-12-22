@@ -147,7 +147,8 @@ def _encode_per_tensor(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     import torch_npu
     from torch_npu._C import _cd
 
-    amax = x.float().abs().amax()
+    # Single LpNormV2 reduction on NPU instead of the two-step abs + amax.
+    amax = torch.linalg.vector_norm(x.detach().to(torch.float32), ord=float("inf"))
     amax = torch.where(torch.isfinite(amax) & (amax > 0), amax, torch.ones_like(amax))
     scale = (amax / ANCHOR).float()
     codes = _cd.cast_to_fp8(x.float() / scale, _cd.DType.hifloat8)
@@ -208,9 +209,12 @@ def _rht_select_bsnd(
     query: torch.Tensor, key: torch.Tensor, threshold: float, seed: int = _DEFAULT_RHT_SEED
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate outlier heads after RoPE and before quantization; V is not rotated."""
+    if query.numel() == 0 or key.numel() == 0:
+        return query, key
     with torch.no_grad():
-        query_amax = query.detach().abs().amax(dim=(0, 1, 3))
-        key_amax = key.detach().abs().amax(dim=(0, 1, 3))
+        # Single LpNormV2 reduction on NPU instead of the two-step abs + amax.
+        query_amax = torch.linalg.vector_norm(query.detach(), ord=float("inf"), dim=(0, 1, 3))
+        key_amax = torch.linalg.vector_norm(key.detach(), ord=float("inf"), dim=(0, 1, 3))
         head_amax = torch.maximum(query_amax, key_amax)
         selected = head_amax > threshold * head_amax.median()
     matrix = _rht_mat(query.shape[-1], query.device, query.dtype, seed)
