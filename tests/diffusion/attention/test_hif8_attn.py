@@ -609,7 +609,7 @@ def test_rht_seed_must_be_an_integer(seed):
     backend_kwargs = {"quant": {"rht": True, "rht_seed": seed}}
     with pytest.raises(ValueError, match="rht_seed"):
         _make_impl(backend_kwargs=backend_kwargs)
-    with pytest.raises(TypeError, match="rht_seed"):
+    with pytest.raises(ValueError, match="rht_seed"):
         AttentionSpec(backend="HIF8_ATTN", quant=backend_kwargs["quant"])
 
 
@@ -727,3 +727,37 @@ def test_rht_recomputes_quant_scales_and_leaves_value_untouched(monkeypatch):
     scales = recorded["op_calls"][0]["args"][3:]
     for scale, tensor in zip(scales, expected_inputs):
         torch.testing.assert_close(scale, (tensor.float().abs().amax() / 15.0).view(1))
+
+
+@pytest.mark.parametrize("rht", [1, "true", 0.0])
+def test_rht_must_be_a_bool(rht):
+    backend_kwargs = {"quant": {"rht": rht}}
+    with pytest.raises(ValueError, match="quant.rht"):
+        _make_impl(backend_kwargs=backend_kwargs)
+    with pytest.raises(ValueError, match="quant.rht"):
+        AttentionSpec(backend="HIF8_ATTN", quant=backend_kwargs["quant"])
+
+
+def test_rht_config_defaults_and_null_values():
+    assert hif8_quant_fa.validate_rht_config(128, None) == (False, 0.0, 1234)
+    assert hif8_quant_fa.validate_rht_config(128, {}) == (False, 0.0, 1234)
+    assert hif8_quant_fa.validate_rht_config(128, {"rht": None, "rht_threshold": None, "rht_seed": None}) == (
+        False,
+        0.0,
+        1234,
+    )
+    assert hif8_quant_fa.validate_rht_config(128, {"rht": True, "rht_threshold": 2.0, "rht_seed": 7}) == (True, 2.0, 7)
+
+
+def test_rht_quant_is_enabled_only_by_the_rht_switch():
+    assert AttentionSpec(backend="HIF8_ATTN", quant={"rht": True}).quant.enabled is True
+    spec = AttentionSpec(backend="HIF8_ATTN", quant={"rht_threshold": 0.5, "rht_seed": 7})
+    assert spec.quant.enabled is False
+    assert spec.backend_kwargs() == {"quant": {"rht_threshold": 0.5, "rht_seed": 7}}
+
+
+def test_rht_matrix_cache_is_bounded():
+    assert hif8_quant_fa._build_rht_mat.cache_info().maxsize == hif8_quant_fa._RHT_MAT_CACHE_SIZE
+    for seed in range(hif8_quant_fa._RHT_MAT_CACHE_SIZE + 4):
+        hif8_quant_fa._rht_mat(16, torch.device("cpu"), torch.float32, seed=seed)
+    assert hif8_quant_fa._build_rht_mat.cache_info().currsize <= hif8_quant_fa._RHT_MAT_CACHE_SIZE

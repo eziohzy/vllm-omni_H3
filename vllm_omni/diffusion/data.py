@@ -2652,15 +2652,14 @@ class AttnQuantSpec:
                 f"quant.fp8_fa_mode={self.fp8_fa_mode!r} unsupported; use one of {sorted(self._VALID_FP8_FA_MODES)}."
             )
         if self.rht is not None and not isinstance(self.rht, bool):
-            raise TypeError(f"Expected bool for quant.rht, got {type(self.rht)!r}")
+            raise ValueError(f"Expected bool for quant.rht, got {type(self.rht)!r}")
         self.rht_threshold = _in_range(self.rht_threshold, "quant.rht_threshold", 0.0, None)
-        if self.rht_seed is not None and (
-            isinstance(self.rht_seed, bool) or not isinstance(self.rht_seed, int)
-        ):
-            raise TypeError(f"Expected int for quant.rht_seed, got {type(self.rht_seed)!r}")
+        if self.rht_seed is not None and (isinstance(self.rht_seed, bool) or not isinstance(self.rht_seed, int)):
+            raise ValueError(f"Expected int for quant.rht_seed, got {type(self.rht_seed)!r}")
 
     @property
     def enabled(self) -> bool:
+        # rht_threshold and rht_seed alone do nothing: only the rht switch turns RHT on.
         return any(
             value is not None
             for value in (
@@ -2672,8 +2671,6 @@ class AttnQuantSpec:
                 self.mxfp4_scale_alg,
                 self.mxfp4_dst_type_max,
                 self.rht,
-                self.rht_threshold,
-                self.rht_seed,
             )
         )
 

@@ -100,13 +100,7 @@ class Hif8AttnImpl(FlashAttentionImpl):
 
         from vllm_omni.platforms.npu.attention import hif8_quant_fa
 
-        self.rht = self.quant_options.get("rht", False)
-        self.rht_threshold = hif8_quant_fa._validate_rht_options(
-            head_size, self.rht, self.quant_options.get("rht_threshold", 0.0)
-        )
-        self.rht_seed = hif8_quant_fa._validate_rht_seed(
-            self.quant_options.get("rht_seed", hif8_quant_fa._DEFAULT_RHT_SEED)
-        )
+        self.rht, self.rht_threshold, self.rht_seed = hif8_quant_fa.validate_rht_config(head_size, self.quant_options)
         hif8_quant_fa.warm_up()
 
     def _unsupported_reason(self, query: torch.Tensor, attn_metadata: AttentionMetadata | None) -> str | None:
