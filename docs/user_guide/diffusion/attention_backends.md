@@ -102,6 +102,28 @@ if _is_spawn_child():
         ctypes.CDLL("libascendcl.so").aclrtResetDevice(ctypes.c_int(0))
 ```
 
+#### Optional RHT
+
+`quant` on `HIF8_ATTN` accepts three keys, all opt-in; no other `quant` field is
+allowed with this backend.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `rht` | `false` | Rotate Q and K with one shared orthogonal matrix `diag(signs) @ H / sqrt(D)` before the HiFloat8 encoding. V is not rotated and the output is not rotated back, so every score `q k^T` is preserved exactly and only the quantization error changes. |
+| `rht_threshold` | `0.0` | A head is rotated when `max(amax_q, amax_k) > rht_threshold * median` over heads. `0.0` rotates every head with a non-zero amax; a larger value rotates only outlier heads. |
+| `rht_seed` | `1234` | Seed of the CPU generator that draws the `+/-1` signs. |
+
+`rht: true` needs a power-of-two head size (64, 128 or 256); a head size of 72 is
+rejected while the model is being built, as are a non-finite or negative
+`rht_threshold` and a non-integer `rht_seed`. The matrix is built once per
+`(head size, seed, device, dtype)` and cached.
+
+```json
+{"default": {"backend": "HIF8_ATTN", "quant": {"rht": true, "rht_threshold": 2.0, "rht_seed": 1234}}}
+```
+
+Set `rht_threshold` to the value the checkpoint was trained with.
+
 ## Configuration
 
 Backend selection is resolved in this order:

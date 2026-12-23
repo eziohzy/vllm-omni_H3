@@ -36,9 +36,13 @@ segfaulting once MindIE-SD is in the process.
 
 from __future__ import annotations
 
+import functools
+import math
 import os
 import sys
 import threading
+from collections.abc import Mapping
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
@@ -146,18 +150,120 @@ def _encode_per_tensor(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     import torch_npu
     from torch_npu._C import _cd
 
-    amax = x.float().abs().amax()
+    # Single LpNormV2 reduction on NPU instead of the two-step abs + amax.
+    amax = torch.linalg.vector_norm(x.detach().to(torch.float32), ord=float("inf"))
     amax = torch.where(torch.isfinite(amax) & (amax > 0), amax, torch.ones_like(amax))
     scale = (amax / ANCHOR).float()
     codes = _cd.cast_to_fp8(x.float() / scale, _cd.DType.hifloat8)
     return codes.view(torch.uint8).contiguous(), scale.view(1).contiguous()
 
 
-def _forward(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float) -> torch.Tensor:
+_DEFAULT_RHT_SEED = 1234  # MiniMax-H3 训练契约的默认值。
+# One (D, D) matrix per (head_dim, seed, device, dtype) is at most 256 KiB in fp32 and a
+# process only ever sees a couple of keys; the bound keeps a caller that sweeps seeds from
+# growing the cache without limit.
+_RHT_MAT_CACHE_SIZE = 16
+
+
+def _validate_rht_options(head_dim: int, rht: bool, threshold: float) -> float:
+    if not isinstance(rht, bool):
+        raise ValueError(f"HIF8_ATTN quant.rht must be a bool; got {rht!r}.")
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"HIF8_ATTN quant.rht_threshold must be finite and >= 0; got {threshold!r}.") from exc
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError(f"HIF8_ATTN quant.rht_threshold must be finite and >= 0; got {threshold!r}.")
+    if rht and (head_dim <= 0 or head_dim & (head_dim - 1)):
+        raise ValueError(f"HIF8_ATTN quant.rht requires a power-of-two head size; got {head_dim}.")
+    return threshold
+
+
+def _validate_rht_seed(seed: int) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"HIF8_ATTN quant.rht_seed must be an integer; got {seed!r}.")
+    return seed
+
+
+def validate_rht_config(head_dim: int, options: Mapping[str, Any] | None) -> tuple[bool, float, int]:
+    """Validate one ``quant`` mapping's RHT keys and return ``(rht, threshold, seed)``.
+
+    Missing keys and ``None`` values take the defaults, matching how
+    ``AttentionSpec.backend_kwargs()`` serializes a quant spec. Raises
+    ``ValueError`` for an invalid value or type; with ``rht`` set, ``head_dim``
+    must be a power of two.
+    """
+    options = options or {}
+    rht = options.get("rht")
+    rht = False if rht is None else rht
+    threshold = options.get("rht_threshold")
+    threshold = _validate_rht_options(head_dim, rht, 0.0 if threshold is None else threshold)
+    seed = options.get("rht_seed")
+    seed = _validate_rht_seed(_DEFAULT_RHT_SEED if seed is None else seed)
+    return rht, threshold, seed
+
+
+def _hadamard_matrix(head_dim: int, device: torch.device) -> torch.Tensor:
+    matrix = torch.ones(1, 1, device=device, dtype=torch.float32)
+    while matrix.shape[0] < head_dim:
+        matrix = torch.cat(
+            [torch.cat([matrix, matrix], dim=1), torch.cat([matrix, -matrix], dim=1)],
+            dim=0,
+        )
+    return matrix
+
+
+@functools.lru_cache(maxsize=_RHT_MAT_CACHE_SIZE)
+def _build_rht_mat(head_dim: int, device: torch.device, dtype: torch.dtype, seed: int) -> torch.Tensor:
+    """Build the training-compatible diag(signs) @ H / sqrt(D); cached on the arguments."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    signs = (torch.randint(0, 2, (head_dim,), generator=generator) * 2 - 1).to(device=device, dtype=torch.float32)
+    return torch.diag(signs).matmul(_hadamard_matrix(head_dim, device)).div_(math.sqrt(head_dim)).to(dtype)
+
+
+def _rht_mat(head_dim: int, device: torch.device, dtype: torch.dtype, seed: int = _DEFAULT_RHT_SEED) -> torch.Tensor:
+    """Return the cached ``(head_dim, seed, device, dtype)`` rotation matrix."""
+    return _build_rht_mat(head_dim, device, dtype, seed)
+
+
+def _rht_select_bsnd(
+    query: torch.Tensor, key: torch.Tensor, threshold: float, seed: int = _DEFAULT_RHT_SEED
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate outlier heads after RoPE and before quantization; V is not rotated."""
+    if query.numel() == 0 or key.numel() == 0:
+        return query, key
+    with torch.no_grad():
+        # Single LpNormV2 reduction on NPU instead of the two-step abs + amax.
+        query_amax = torch.linalg.vector_norm(query.detach(), ord=float("inf"), dim=(0, 1, 3))
+        key_amax = torch.linalg.vector_norm(key.detach(), ord=float("inf"), dim=(0, 1, 3))
+        head_amax = torch.maximum(query_amax, key_amax)
+        selected = head_amax > threshold * head_amax.median()
+    matrix = _rht_mat(query.shape[-1], query.device, query.dtype, seed)
+    selected = selected.view(1, 1, -1, 1)
+
+    def apply(tensor: torch.Tensor) -> torch.Tensor:
+        return torch.where(selected, torch.matmul(tensor, matrix), tensor)
+
+    return apply(query), apply(key)
+
+
+def _forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    softmax_scale: float,
+    rht: bool = False,
+    rht_threshold: float = 0.0,
+    rht_seed: int = _DEFAULT_RHT_SEED,
+) -> torch.Tensor:
     batch, seq_q, heads_q, head_dim = query.shape
     heads_kv = key.shape[2]
     seq_kv = key.shape[1]
 
+    rht_threshold = _validate_rht_options(head_dim, rht, rht_threshold)
+    rht_seed = _validate_rht_seed(rht_seed)
+    if rht:
+        query, key = _rht_select_bsnd(query, key, rht_threshold, rht_seed)
     q_codes, q_scale = _encode_per_tensor(query)
     k_codes, k_scale = _encode_per_tensor(key)
     v_codes, v_scale = _encode_per_tensor(value)
@@ -228,6 +334,9 @@ def quant_fa_forward(
     value: torch.Tensor,
     *,
     softmax_scale: float,
+    rht: bool = False,
+    rht_threshold: float = 0.0,
+    rht_seed: int = _DEFAULT_RHT_SEED,
 ) -> torch.Tensor:
     """HiFloat8-QKV attention over BSND bf16 inputs; returns BSND bf16.
 
@@ -238,13 +347,13 @@ def quant_fa_forward(
     """
     global _warmed
     if _warmed:
-        return _forward(query, key, value, softmax_scale)
+        return _forward(query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed)
     with _warm_lock:
         if _warmed:
-            return _forward(query, key, value, softmax_scale)
+            return _forward(query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed)
         saved = os.environ.pop(_OPP_PATH_ENV, None)
         try:
-            out = _forward(query, key, value, softmax_scale)
+            out = _forward(query, key, value, softmax_scale, rht=rht, rht_threshold=rht_threshold, rht_seed=rht_seed)
         finally:
             if saved is not None:
                 os.environ[_OPP_PATH_ENV] = saved
